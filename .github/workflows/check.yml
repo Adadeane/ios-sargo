@@ -27,6 +27,8 @@ jobs:
           repository: ${{ env.KERNEL_REPOSITORY }}
           ref: ${{ env.KERNEL_REF }}
           path: kernel
+      - name: Boot tooling and SDHCI strategy tests
+        run: python3 -m unittest discover -s phone/tests -v
       - name: The package, brought in and checked as a build would
         run: kernel/tools/device.py add --from "$GITHUB_WORKSPACE/phone"
       - name: Every board and SoC file the kernel would be built with

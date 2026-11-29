@@ -4,14 +4,20 @@ import os
 import shutil
 import sys
 
+failures = []
+
 def patch_file(path, target, replacement, desc):
     if not os.path.exists(path):
         print(f"[sargo-xnu] WARNING: {path} not found for {desc}")
+        failures.append(desc)
         return False
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         content = f.read()
-    if target in content:
-        content = content.replace(target, replacement)
+    if replacement in content:
+        print(f"[sargo-xnu] Already patched {desc} in {os.path.basename(path)}")
+        return True
+    if content.count(target) == 1:
+        content = content.replace(target, replacement, 1)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
         print(f"[sargo-xnu] Patched {desc} in {os.path.basename(path)}")
@@ -20,13 +26,14 @@ def patch_file(path, target, replacement, desc):
         # Try normalizing line endings
         target_norm = target.replace("\r\n", "\n")
         content_norm = content.replace("\r\n", "\n")
-        if target_norm in content_norm:
-            content_norm = content_norm.replace(target_norm, replacement.replace("\r\n", "\n"))
+        if content_norm.count(target_norm) == 1:
+            content_norm = content_norm.replace(target_norm, replacement.replace("\r\n", "\n"), 1)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(content_norm)
             print(f"[sargo-xnu] Patched {desc} (normalized) in {os.path.basename(path)}")
             return True
-        print(f"[sargo-xnu] WARNING: target not found for {desc} in {os.path.basename(path)}")
+        print(f"[sargo-xnu] ERROR: expected exactly one target for {desc} in {os.path.basename(path)}")
+        failures.append(desc)
         return False
 
 def main():
@@ -147,6 +154,8 @@ def main():
 \t\tif (0 /* SARGO: always allow unrestricted FS for dyld cache */) {"""
     patch_file(vm_unix_c, csr_target, csr_repl, "shared_region CSR bypass")
 
+    if failures:
+        raise SystemExit("[sargo-xnu] Required patches failed: " + ", ".join(failures))
     print("[sargo-xnu] All assembled XNU patches successfully applied!")
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ make publish DEVICE=sargo REPO=PATH-OF-A-CHECKOUT-OF-THIS-REPOSITORY   # the ima
 `build/images/sargo/` of the kernel's checkout; it has a `boot.img` for `fastboot boot` when the phone's UEFI build is in
 `firmware/sargo/uefi/` there and `board.dts` has a `uefi { }` section (Documentation/porting.md, step 2).
 
+The default board arguments let the loader use a supplied RAM disk as `md0`; the built payload does not contain a root filesystem. Supply a compatible system image before expecting the kernel to mount root. The optional `rd=sdhciroot0 sdhciroot=userdata` path needs the SDHCI driver and XNU hook installed by `tools/patch_assembled_xnu.py` (the Codemagic build does this). A normal `make phone` does not install them. The driver is experimental and read-only, and a standard encrypted Android userdata partition is not a HakiOS root.
+
 To run it from the phone's RAM (nothing is written to its storage) with the kernel's `./bench`:
 
 ```sh

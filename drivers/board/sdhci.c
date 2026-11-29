@@ -1,5 +1,5 @@
 /*
- * SARGO internal eMMC root device (read-only, PIO).
+ * SARGO internal eMMC root device (read-only, polled ADMA2).
  *
  * The Pixel 3a is eMMC 5.1, not UFS: the SDHCI host is sdhci@7c4000
  * (compatible qcom,sdhci-msm-v5, regs 0x7c4000/0x1000 + 0x7c5000/0x1000
@@ -11,15 +11,13 @@
  * bus to 1-bit, the clock to 400 kHz, and runs the standard eMMC init
  * sequence (CMD0 -> CMD1 -> CMD2 -> CMD3 -> CMD9 -> CMD7 -> CMD16)
  * before issuing polled CMD17 single-block reads through the SDHCI
- * buffer port. It finds one GPT partition by name (boot-arg
+ * ADMA2. It finds one GPT partition by name (boot-arg
  * sdhciroot=, default "userdata") and exposes it as the BSD disk
  * sdhciroot0 (rsdhciroot0), with 512-byte sectors. Root on it with
  * rd=sdhciroot0.
  *
- * Polled PIO reads data one 512-byte block at a time through
- * the static bounce buffer. At 400 kHz the throughput is ~30-40 KB/s: slow, but
- * enough to mount the root and reach SpringBoard. Faster clocks are
- * a later step.
+ * Reads use a static 512-byte bounce buffer and a polled ADMA2 transfer.
+ * The 25 MHz mode and 400 kHz fallback both require on-device validation.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -438,14 +436,21 @@ sdhci_cmd(uint8_t idx, uint32_t arg, uint8_t flags, int data, uint32_t *resp)
 		goto out;
 	}
 
-	if (!data) {
+	/* R1b commands hold DAT0 busy after command-complete. Wait for the
+	 * controller's transfer-complete event before issuing another command. */
+	if (resp && idx == 6 && (resp[0] & (1u << 7))) {
+		printf("SARGO SDHCI: CMD6 switch error, card status 0x%08x\n", resp[0]);
+		error = EIO;
+		goto out;
+	}
+	if (!data && (flags & 0x03) != CMD_RESP_SHORT_BUSY) {
 		goto out;
 	}
 
 	/* W1C: clear command-complete status ONLY. */
 	sdhci_wr32(REG_INT_STATUS, INT_CMD_COMPLETE);
 
-	/* Wait for 64-bit ADMA2 data transfer complete or error. */
+	/* Wait for data transfer or R1b busy completion, or an error. */
 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
 	deadline += mach_absolute_time();
 	for (;;) {
@@ -454,9 +459,11 @@ sdhci_cmd(uint8_t idx, uint32_t arg, uint8_t flags, int data, uint32_t *resp)
 		eint = (uint16_t)(st >> 16);
 
 		if (nint & INT_XFER_COMPLETE) {
-			/* ADMA2 transfer completed: invalidate CPU data cache over bounce buffer */
-			sargo_inval_dcache((vm_offset_t)ss.bounce, SDHCI_BLOCK);
-			__builtin_arm_dsb(0xf);
+			if (data) {
+				/* ADMA2 has finished writing the bounce buffer. */
+				sargo_inval_dcache((vm_offset_t)ss.bounce, SDHCI_BLOCK);
+				__builtin_arm_dsb(0xf);
+			}
 			sdhci_wr32(REG_INT_STATUS, INT_XFER_COMPLETE);
 			break;
 		}
@@ -534,7 +541,7 @@ sdhci_init_card(void)
 
 	/* Enable the interrupt status bits we poll. */
 	sdhci_wr32(REG_INT_STATUS_EN, 0xffffffffu);
-	sdhci_wr32(REG_INT_SIGNAL_EN, 0xffffffffu);
+	sdhci_wr32(REG_INT_SIGNAL_EN, 0);  /* polled driver: do not raise unhandled IRQs */
 
 	/* 1-bit bus, 64-bit ADMA2 (0x18), power on 3.3V: 32-bit atomic writes! */
 	sdhci_set_host_pwr(0x18, 0x0f);
@@ -584,7 +591,10 @@ sdhci_init_card(void)
 	}
 
 	ss.fail = "clock";
-	sdhci_set_clock(400000);
+	error = sdhci_set_clock(400000);
+	if (error) {
+		return error;
+	}
 
 	/* CMD0: reset the card to idle. No response. */
 	ss.fail = "CMD0";
@@ -729,13 +739,19 @@ sdhci_init_card(void)
 		error = sdhci_read_block(0);
 		if (error) {
 			printf("SARGO SDHCI: 25 MHz read verify failed (%d), falling back to 400 kHz\n", error);
-			sdhci_set_clock(400000);
+			error = sdhci_set_clock(400000);
+			if (error) {
+				return error;
+			}
 		} else {
 			printf("SARGO SDHCI: 25 MHz high-speed transfer mode enabled and verified OK\n");
 		}
 	} else {
 		printf("SARGO SDHCI: 25 MHz clock setup failed (%d), remaining at 400 kHz\n", error);
-		sdhci_set_clock(400000);
+		error = sdhci_set_clock(400000);
+		if (error) {
+			return error;
+		}
 	}
 	return 0;
 }
@@ -785,7 +801,10 @@ sdhci_find_partition(const char *want)
 	memcpy(&entry_lba, b + 72, 8);
 	memcpy(&nent, b + 80, 4);
 	memcpy(&esz, b + 84, 4);
-	if (esz != 128 || nent == 0) {
+	/* CMD17 uses a 32-bit sector address; bound the table before scanning. */
+	if (esz != 128 || nent == 0 || nent > 16384 ||
+	    entry_lba > UINT32_MAX ||
+	    ((uint64_t)nent * esz - 1) / SDHCI_BLOCK > UINT32_MAX - entry_lba) {
 		printf("SARGO SDHCI: unsupported GPT entries %u x %u\n", nent, esz);
 		return ENXIO;
 	}
@@ -820,7 +839,7 @@ sdhci_find_partition(const char *want)
 			}
 			memcpy(&first, e + 32, 8);
 			memcpy(&last, e + 40, 8);
-			if (last < first) {
+			if (first == 0 || last < first || last > UINT32_MAX) {
 				return ENXIO;
 			}
 			ss.first_block = first;
@@ -852,23 +871,20 @@ sargo_sdhci_strategy(buf_t bp)
 {
 	int error = 0;
 	caddr_t vaddr = NULL;
-	uint64_t off = (uint64_t)buf_blkno(bp) * ss.secsize;
+	uint64_t off;
 	uint32_t count = buf_count(bp);
 	uint64_t part_bytes = ss.nblocks * SDHCI_BLOCK;
 
 	buf_setresid(bp, count);
 	if (!(buf_flags(bp) & B_READ)) {
-		/*
-		 * Absorb write requests without error. Early launchd and
-		 * mount -u / remount the root filesystem and flush dirty
-		 * buffers; returning EROFS here causes launchd to panic
-		 * ("launchd panic mount[3] exited"). Pretend the write
-		 * succeeded with zero residual bytes.
-		 */
-		buf_setresid(bp, 0);
-		buf_biodone(bp);
-		return;
+		error = EROFS;
+		goto done;
 	}
+	if (buf_blkno(bp) < 0 || (uint64_t)buf_blkno(bp) > UINT64_MAX / ss.secsize) {
+		error = EINVAL;
+		goto done;
+	}
+	off = (uint64_t)buf_blkno(bp) * ss.secsize;
 	if (off > part_bytes || count > part_bytes - off) {
 		error = EINVAL;
 		goto done;
@@ -967,7 +983,7 @@ sargo_sdhci_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fla
 		*o = ss.nblocks * SDHCI_BLOCK / ss.secsize;
 		return 0;
 	case DKIOCISWRITABLE:
-		*f = 1;
+		*f = 0;
 		return 0;
 	case DKIOCSYNCHRONIZE:
 	case DKIOCSYNCHRONIZECACHE:
@@ -1002,7 +1018,7 @@ sargo_sdhci_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p
 static int
 sargo_sdhci_psize(__unused dev_t dev)
 {
-	return ss.ready ? (int)MIN(ss.nblocks * SDHCI_BLOCK / ss.secsize, INT_MAX) : -1;
+	return ss.ready ? (int)ss.secsize : -1;
 }
 
 static int
@@ -1014,8 +1030,8 @@ sargo_sdhci_read(dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 sargo_sdhci_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	uio_setresid(uio, 0);
-	return 0;
+	(void)uio;
+	return EROFS;
 }
 
 static const struct bdevsw sargo_sdhci_bdevsw = {
@@ -1066,6 +1082,10 @@ sargo_sdhci_init(void)
 	ss.regs = ml_io_map(SARGO_SDHCI_BASE, SARGO_SDHCI_SIZE);
 	ss.cq_regs = ml_io_map(SARGO_CQHCI_BASE, SARGO_CQHCI_SIZE);
 	ss.secsize = DEV_BSIZE;
+	if (!ss.regs || !ss.cq_regs) {
+		ss.fail = "register mapping";
+		return ENXIO;
+	}
 
 	lck_mtx_lock(&sargo_sdhci_lock);
 	error = sdhci_init_card();
@@ -1084,6 +1104,7 @@ sargo_sdhci_init(void)
 	}
 	ss.cmajor = cdevsw_add_with_bdev(-1, &sargo_sdhci_cdevsw, ss.bmajor);
 	if (ss.cmajor < 0) {
+		(void)bdevsw_remove(ss.bmajor, &sargo_sdhci_bdevsw);
 		return ENXIO;
 	}
 	ss.bdev = makedev(ss.bmajor, 0);

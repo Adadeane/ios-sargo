@@ -148,6 +148,9 @@ def main():
         payload = a.payload.read_bytes()
         if len(payload) < 8 or payload[:4] != PAYLOAD_MAGIC:
             p.error(f"{a.payload} is not an XNUP payload")
+        declared_size = struct.unpack_from("<I", payload, 4)[0] + 8
+        if declared_size != len(payload):
+            p.error(f"{a.payload} has an invalid XNUP length (header: {declared_size}, file: {len(payload)})")
         if len(payload) > PAYLOAD_LIMIT:
             p.error(f"payload exceeds 63 MiB UEFI reservation ({len(payload)} bytes)")
         entries.insert(0, ("payload", payload))
