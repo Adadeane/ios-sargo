@@ -65,6 +65,14 @@
 
 	// Machine layout for arch/arm64/boot/ loader. Note: sargo uses eMMC (sdhci@7c4000),
 	// not UFS (ufshc@1d84000 is disabled in live FDT), so platform.ufs is omitted.
+	//
+	// Additional verified hardware blocks from sargo-stock.dtb (for future drivers):
+	//   Adreno 615 (A630-gen, chip_id 0x06010500; NOT compatible with adreno.c A660 FW):
+	//     kgsl-3d0 0x05000000 (size 0x40000), smmu 0x05040000, cx_dbgc 0x05061000,
+	//     gmu 0x0506a000 (size 0x31000), gpucc 0x05090000, pdc 0x0b200000, qfprom 0x00780000
+	//   Touchscreen (Synaptics RMI4 I2C, handled by drivers/board/rmi4.c):
+	//     qupv3_se9_i2c 0x00a84000 (addr 0x20, gpio6/7 func qup9, INT gpio125)
+	//     gcc wrap1_s_ahb cbcr 0x18010 (vote 0x5200c bit 21), wrap1_s1 cbcr 0x18144 (bit 23)
 	platform {
 		io-base = <0x00400000>;
 		io-size = <0x3fc00000>;

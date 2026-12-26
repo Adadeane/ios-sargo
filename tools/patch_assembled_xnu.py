@@ -47,21 +47,47 @@ def main():
     print(f"[sargo-xnu] XNU tree dir: {xnu_dir}")
     print(f"[sargo-xnu] Sargo dir:    {sargo_dir}")
 
-    # 1. Copy drivers/board/sdhci.c into bsd/dev/board/sdhci.c
-    src_sdhci = os.path.join(sargo_dir, "drivers", "board", "sdhci.c")
-    dst_sdhci = os.path.join(xnu_dir, "bsd", "dev", "board", "sdhci.c")
-    os.makedirs(os.path.dirname(dst_sdhci), exist_ok=True)
-    shutil.copy2(src_sdhci, dst_sdhci)
-    print(f"[sargo-xnu] Copied sdhci.c to {dst_sdhci} ({os.path.getsize(dst_sdhci)} bytes)")
+    # 1. Copy drivers/board/sdhci.c and drivers/board/rmi4.c into bsd/dev/board/
+    for drv in ("sdhci.c", "rmi4.c"):
+        src_drv = os.path.join(sargo_dir, "drivers", "board", drv)
+        dst_drv = os.path.join(xnu_dir, "bsd", "dev", "board", drv)
+        os.makedirs(os.path.dirname(dst_drv), exist_ok=True)
+        shutil.copy2(src_drv, dst_drv)
+        print(f"[sargo-xnu] Copied {drv} to {dst_drv} ({os.path.getsize(dst_drv)} bytes)")
 
-    # 2. Append bsd/dev/board/sdhci.c to bsd/conf/files
+    # 2. Register board drivers in bsd/conf/files
     files_conf = os.path.join(xnu_dir, "bsd", "conf", "files")
     with open(files_conf, "r", encoding="utf-8", errors="ignore") as f:
         fc = f.read()
-    if "bsd/dev/board/sdhci.c" not in fc:
+    to_add = [f"bsd/dev/board/{d}" for d in ("sdhci.c", "rmi4.c") if f"bsd/dev/board/{d}" not in fc]
+    if to_add:
         with open(files_conf, "a", encoding="utf-8") as f:
-            f.write("\nbsd/dev/board/sdhci.c\t\tstandard\n")
-        print("[sargo-xnu] Registered bsd/dev/board/sdhci.c in bsd/conf/files")
+            for entry in to_add:
+                f.write(f"\n{entry}\t\tstandard\n")
+                print(f"[sargo-xnu] Registered {entry} in bsd/conf/files")
+
+    # 2b. Wire hakios_rmi4_init() into bsd/dev/board/drivers.c
+    drivers_c = os.path.join(xnu_dir, "bsd", "dev", "board", "drivers.c")
+    patch_file(
+        drivers_c,
+        'extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */',
+        'extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */\nextern void hakios_rmi4_init(void);             /* bsd/dev/board/rmi4.c */',
+        "declare hakios_rmi4_init",
+    )
+    patch_file(
+        drivers_c,
+        """\t} else if (PE_parse_boot_argn("touchscreen", &asked, sizeof(asked)) && asked != 0) {
+\t\t/* boot-arg touchscreen=1 asks for the touch screen; read here only to say that this board has none */
+\t\thakios_say("touch: touchscreen=%d, but this board's board.dts lists no touch controller (\\"touch-...\\")\\n", asked);
+\t}""",
+        """\t} else if (hakios_board() != NULL && strcmp(hakios_board()->name, "sargo") == 0) {
+\t\thakios_rmi4_init();
+\t} else if (PE_parse_boot_argn("touchscreen", &asked, sizeof(asked)) && asked != 0) {
+\t\t/* boot-arg touchscreen=1 asks for the touch screen; read here only to say that this board has none */
+\t\thakios_say("touch: touchscreen=%d, but this board's board.dts lists no touch controller (\\"touch-...\\")\\n", asked);
+\t}""",
+        "call hakios_rmi4_init",
+    )
 
     # 3. Hook sdhciroot0 / ufsroot0 and fixed unit 1 for RAMDisk1 in IOKitBSDInit.cpp
     iokit_cpp = os.path.join(xnu_dir, "iokit", "bsddev", "IOKitBSDInit.cpp")

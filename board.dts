@@ -8,9 +8,14 @@
 	description = "Google Pixel 3a";
 	soc = "sdm670";
 
-	// Start empty for initial bring-up (Documentation/porting.md, step 4).
-	// Ready once verified on hardware: display-scan, buttons-pmic, cpufreq-epss, ddr-rpmh.
-	features = <>;
+	// Verified features supported by upstream hakios-xnu-kernel on SDM670:
+	//   buttons-pmic  : PM660 PON (kpdpwr/resin) + PM660L GPIO7 (vol-up), read-only SPMI
+	//   display-scan  : MDSS INTF_1 readout counters (0x0ae6b800)
+	//   cpufreq-epss  : SDM670 OSM domains (0x17d43000 / 0x17d45800)
+	//   ddr-rpmh      : RPMh cmd-db (0x85fe0000) / APPS RSC (0x179e0000)
+	// Note: touch (Synaptics RMI4 I2C) is handled by drivers/board/rmi4.c (touchscreen=1).
+	//       gpu-a660 is intentionally omitted because sargo has Adreno 615 (A630-gen FW).
+	features = "buttons-pmic", "display-scan", "cpufreq-epss", "ddr-rpmh";
 
 	// Loader framebuffer address (cont_splash_region@9c000000: 1080x2220 ARGB8888, stride 4320).
 	loader {
@@ -46,10 +51,10 @@
 		name = "PM660 RTC";
 	};
 
-	// Verified boot arguments for iOS 26.6.2 (23G90) Home Screen on sargo (8 cores, eMMC root, no island hook).
+	// Verified boot arguments for iOS 26.6.2 (23G90) on sargo (8 cores, eMMC root, buttons, backlight, cpufreq, ddr, RMI4 touch).
 	boot {
 		fastboot-product = "sargo";
 		cpus = <8>;
-		bootargs = "debug=0xc", "serial=3", "cpus=8", "keepsyms=1", "rd=sdhciroot0", "sdhciroot=userdata", "unentitled_ios_sim_launch=1", "ignition_level=1", "wdt=-1", "wdt_test=no_user_checkin", "rootrw=0", "launchd_unsecure_cache=1", "island=0";
+		bootargs = "debug=0xc", "serial=3", "cpus=8", "keepsyms=1", "rd=sdhciroot0", "sdhciroot=userdata", "unentitled_ios_sim_launch=1", "ignition_level=1", "wdt=-1", "wdt_test=no_user_checkin", "rootrw=0", "launchd_unsecure_cache=1", "island=0", "buttons=1", "backlight=2", "cpufreq=1", "ddr=2", "touchscreen=1", "gpu=0";
 	};
 };
