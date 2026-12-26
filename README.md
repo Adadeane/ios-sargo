@@ -4,7 +4,7 @@
 | --- | --- |
 | Device | Google Pixel 3a (`sargo`) |
 | SoC | Qualcomm Snapdragon 670 (`sdm670`); [`soc.dtsi`](soc.dtsi) |
-| State | Device package (`board.dts`, `soc.dtsi`) and U-Boot/UEFI profile drafted and schema-validated against `hakios-xnu-kernel` (`tools/boards.py check`). Kernel/U-Boot compilation and on-device boot require Linux/macOS (`clang`, `lld`, `aarch64-linux-gnu-gcc`, iPhoneOS SDK). |
+| State | **Boots iOS 26.6.2 (`23G90`) to SpringBoard / Home Screen** on hardware (`cpus=8`, 8-bit SDR multi-block `CMD18` eMMC root, `gpu=0` software render, `island=0`). |
 
 The initial bring-up runs U-Boot, the loader and kernel from RAM via `fastboot boot`. An unlocked bootloader is required. The packed image does not contain a root filesystem: supply a compatible RAM disk through the loader/bench before attempting a full boot. The default arguments let the loader select `rd=md0`.
 

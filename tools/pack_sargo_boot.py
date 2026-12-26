@@ -20,7 +20,7 @@ KERNEL_OFFSET = 0x00008000
 RAMDISK_OFFSET = 0x01000000
 SECOND_OFFSET = 0x00000000
 TAGS_OFFSET = 0x00000100
-DTB_OFFSET = 0x01F00000
+DTB_OFFSET = 0x03000000
 
 # os_version=15.0.0, os_patch_level=2025-11 -> ((15<<14)|(0<<7)|0)<<11 | ((2025-2000)<<4)|11
 OS_VERSION = ((15 << 14) << 11) | ((2025 - 2000) << 4) | 11
@@ -71,6 +71,10 @@ def compress_lz4(data: bytes) -> bytes:
 
 def boot_image_v2(kernel: bytes, ramdisk: bytes, dtb: bytes) -> bytes:
     """Build Android boot.img header v2 with 4096-byte pages for Google Pixel 3a ABL."""
+    if RAMDISK_OFFSET + len(ramdisk) > DTB_OFFSET:
+        raise ValueError(
+            f"ramdisk ({len(ramdisk)} bytes at {hex(RAMDISK_OFFSET)}) overlaps DTB at {hex(DTB_OFFSET)}"
+        )
     sha = hashlib.sha1()
     for part in (kernel, ramdisk, b"", b"", dtb):
         sha.update(part)

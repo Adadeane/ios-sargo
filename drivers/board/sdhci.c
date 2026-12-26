@@ -72,6 +72,18 @@ sargo_inval_dcache(vm_offset_t va, vm_size_t size)
 }
 
 
+static inline void
+sargo_delay_us(uint64_t us)
+{
+	uint64_t ticks, end;
+	nanoseconds_to_absolutetime(us * 1000ULL, &ticks);
+	end = mach_absolute_time() + ticks;
+	while (mach_absolute_time() < end) {
+		__asm__ volatile("yield" ::: "memory");
+	}
+}
+#define delay(us) sargo_delay_us(us)
+
 /* SDHCI standard register offsets (SD Host Controller spec). */
 #define REG_DMA_ADDR        0x00
 #define REG_BLOCK_SIZE      0x04
@@ -150,6 +162,8 @@ static struct sdhci_adma2_desc64 ss_adma[2] __attribute__((aligned(64)));
 #define CMD_FLAG_DATA       0x20
 
 #define SDHCI_BLOCK         512u
+#define SDHCI_BOUNCE_BLOCKS 128u
+#define SDHCI_BOUNCE_BYTES  (SDHCI_BLOCK * SDHCI_BOUNCE_BLOCKS)
 #define CMD_TIMEOUT_NS      (1ull * NSEC_PER_SEC)
 #define INIT_TIMEOUT_NS     (2ull * NSEC_PER_SEC)
 
@@ -157,6 +171,7 @@ static struct {
 	vm_offset_t regs;
 	vm_offset_t cq_regs;                    /* CQHCI block at 0x7c5000 */
 	uint16_t rca;
+	uint8_t hostctl;                        /* 0x18 (1-bit ADMA64) or 0x38 (8-bit ADMA64) */
 	uint64_t first_block, nblocks;          /* partition, in 512-byte blocks */
 	uint32_t secsize;                       /* logical sector size for the BSD layer */
 	int bmajor, cmajor;
@@ -170,7 +185,7 @@ static struct {
 	uint32_t last_pres;                     /* diagnostic: PRESENT_STATE at a data timeout */
 	uint32_t last_dcnt, last_fcnt;          /* diagnostic: data/FIFO counts at a data timeout */
 	const char *data_fail;                  /* diagnostic: which data-phase step failed */
-	uint32_t bounce[SDHCI_BLOCK / sizeof(uint32_t)] __attribute__((aligned(64)));
+	uint32_t bounce[SDHCI_BOUNCE_BYTES / sizeof(uint32_t)] __attribute__((aligned(64)));
 } ss;
 
 static LCK_GRP_DECLARE(sargo_sdhci_grp, "sargo_sdhci");
@@ -287,20 +302,33 @@ sdhci_set_clock(uint32_t hz)
 	if (div > 1023) {
 		div = 1023;
 	}
+	uint32_t cur_clk = sdhci_rd32(REG_CLOCK_CONTROL) & 0xffff;
+	if (hz == 400000 && (cur_clk & 0x7u) == 0x7u) {
+		ss.clkctl = (uint16_t)cur_clk;
+		printf("SARGO SDHCI: keeping ABL clkctl 0x%04x (already running)\n", ss.clkctl);
+		return 0;
+	}
 	/* SD clock off, internal clock on with the new divider. Preserving timeout 0x0e. */
 	clk = (uint16_t)(((div & 0xff) << 8) | (((div >> 8) & 0x3) << 6) | 0x1);
+	printf("SARGO SDHCI: set_clock hz=%u base=%uMHz div=%u clk=0x%04x\n", hz, base_mhz, div, clk);
 	sdhci_set_clk_timeout_reset(clk, 0x0e, 0x00);
+	printf("SARGO SDHCI: clkctl after wr=0x%08x t0=%llu\n",
+	    sdhci_rd32(REG_CLOCK_CONTROL), (unsigned long long)mach_absolute_time());
 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
 	deadline += mach_absolute_time();
-	while (!(sdhci_rd32(REG_CLOCK_CONTROL) & 0x2)) {
-		if (mach_absolute_time() > deadline) {
-			printf("SARGO SDHCI: internal clock never stabilised (div %u)\n", div);
+	for (int spin = 0; !(sdhci_rd32(REG_CLOCK_CONTROL) & 0x2); spin++) {
+		if (mach_absolute_time() > deadline || spin > 200000) {
+			printf("SARGO SDHCI: internal clock never stabilised (div %u spin %d t=%llu clkctl=0x%08x)\n",
+			    div, spin, (unsigned long long)mach_absolute_time(), sdhci_rd32(REG_CLOCK_CONTROL));
 			return ETIMEDOUT;
 		}
 		delay(10);
 	}
+	printf("SARGO SDHCI: internal clock stable, enabling SDCLK (t1=%llu)\n",
+	    (unsigned long long)mach_absolute_time());
 	clk |= 0x4;      /* SD clock enable */
 	sdhci_set_clk_timeout_reset(clk, 0x0e, 0x00);
+	printf("SARGO SDHCI: SDCLK write done, settling 2ms\n");
 	delay(2000);     /* 2 ms settle */
 	ss.clkctl = clk;
 	printf("SARGO SDHCI: clock %u Hz (base %u MHz, divider %u, clkctl 0x%04x)\n",
@@ -342,6 +370,7 @@ sdhci_cmd(uint8_t idx, uint32_t arg, uint8_t flags, int data, uint32_t *resp)
 	 * two halves can wipe the other half back to 0, so both pairs
 	 * must be written as single atomic 32-bit dwords. */
 	if (data) {
+		uint32_t xfer_bytes = (uint32_t)data * SDHCI_BLOCK;
 		/* Reset the DAT line state machine and FIFO (SDHCI 2.2.13) atomically
 		 * without wiping the SD clock! */
 		sdhci_set_reset(0x04);        /* SW_RESET_DAT */
@@ -354,19 +383,19 @@ sdhci_cmd(uint8_t idx, uint32_t arg, uint8_t flags, int data, uint32_t *resp)
 			delay(10);
 		}
 		sdhci_set_reset(0x00);
-		sdhci_wr32(REG_BLOCK_SIZE, (1u << 16) | SDHCI_BLOCK);
+		sdhci_wr32(REG_BLOCK_SIZE, ((uint32_t)data << 16) | SDHCI_BLOCK);
 
-		/* Configure 64-bit ADMA2 in REG_HOST_CONTROL (0x18: 1-bit bus, 64-bit ADMA2) */
-		sdhci_set_host_pwr(0x18, 0x0f);
+		/* Configure 64-bit ADMA2 with current bus width (0x18 = 1-bit, 0x38 = 8-bit) */
+		sdhci_set_host_pwr(ss.hostctl ? ss.hostctl : 0x18, 0x0f);
 
 		/* Populate 64-bit ADMA2 descriptor table */
 		uint64_t bounce_phys = (uint64_t)kvtophys((vm_offset_t)ss.bounce);
 		uint64_t desc_phys = (uint64_t)kvtophys((vm_offset_t)ss_adma);
 
-		memset(ss.bounce, 0xaa, SDHCI_BLOCK);
 		memset(ss_adma, 0, sizeof(ss_adma));
 		ss_adma[0].cmd = 0x0023u; /* ADMA2_TRAN_VALID (0x21) | ADMA2_END (0x02) */
-		ss_adma[0].len = SDHCI_BLOCK;
+		/* In ADMA2, length 0 means 65536 bytes (128 * 512) */
+		ss_adma[0].len = (xfer_bytes >= 65536u) ? 0u : (uint16_t)xfer_bytes;
 		ss_adma[0].addr_lo = (uint32_t)(bounce_phys & 0xffffffffu);
 		ss_adma[0].addr_hi = (uint32_t)(bounce_phys >> 32);
 
@@ -375,11 +404,9 @@ sdhci_cmd(uint8_t idx, uint32_t arg, uint8_t flags, int data, uint32_t *resp)
 		ss_adma[1].addr_lo = 0;
 		ss_adma[1].addr_hi = 0;
 
-		/* Flush descriptor to RAM and clean/invalidate bounce buffer */
-		flush_dcache64(desc_phys, sizeof(ss_adma), TRUE);
-		flush_dcache64(bounce_phys, SDHCI_BLOCK, TRUE);
+		/* Flush descriptor to RAM and invalidate bounce buffer */
 		sargo_clean_dcache((vm_offset_t)ss_adma, sizeof(ss_adma));
-		sargo_clean_dcache((vm_offset_t)ss.bounce, SDHCI_BLOCK);
+		sargo_inval_dcache((vm_offset_t)ss.bounce, xfer_bytes);
 
 		/* Program 64-bit ADMA descriptor table pointer */
 		sdhci_wr32(REG_ADMA_ADDR_LO, (uint32_t)(desc_phys & 0xffffffffu));
@@ -387,10 +414,12 @@ sdhci_cmd(uint8_t idx, uint32_t arg, uint8_t flags, int data, uint32_t *resp)
 	}
 	sdhci_wr32(REG_INT_STATUS, 0xffffffffu);        /* clear stale status */
 	sdhci_wr32(REG_ARGUMENT, arg);
-	/* Transfer Mode: Single block read with Block Count Enable + 64-bit ADMA2 (0x0013).
-	 * Written atomically with Command index and flags as a single 32-bit dword. */
+	/* Transfer Mode:
+	 *   data == 1 (CMD17): DMA (0x01) | BLKCNT_EN (0x02) | READ (0x10) = 0x0013
+	 *   data >  1 (CMD18): DMA (0x01) | BLKCNT_EN (0x02) | AUTO_CMD12 (0x04) | READ (0x10) | MULTI (0x20) = 0x0037
+	 */
 	sdhci_wr32(REG_TRANSFER_MODE,
-	    ((((uint32_t)idx << 8) | flags) << 16) | (data ? 0x0013u : 0x0000u));
+	    ((((uint32_t)idx << 8) | flags) << 16) | (data > 1 ? 0x0037u : (data ? 0x0013u : 0x0000u)));
 	__builtin_arm_dsb(0xf);
 
 	/* Wait for command complete or an error. */
@@ -461,7 +490,7 @@ sdhci_cmd(uint8_t idx, uint32_t arg, uint8_t flags, int data, uint32_t *resp)
 		if (nint & INT_XFER_COMPLETE) {
 			if (data) {
 				/* ADMA2 has finished writing the bounce buffer. */
-				sargo_inval_dcache((vm_offset_t)ss.bounce, SDHCI_BLOCK);
+				sargo_inval_dcache((vm_offset_t)ss.bounce, (uint32_t)data * SDHCI_BLOCK);
 				__builtin_arm_dsb(0xf);
 			}
 			sdhci_wr32(REG_INT_STATUS, INT_XFER_COMPLETE);
@@ -504,16 +533,24 @@ out:
 	return error;
 }
 
+/* Read nblks (1..SDHCI_BOUNCE_BLOCKS) 512-byte blocks at lba into ss.bounce. */
+static int
+sdhci_read_blocks(uint64_t lba, uint32_t nblks)
+{
+	uint32_t resp[4];
+	if (lba > UINT32_MAX || nblks == 0 || nblks > SDHCI_BOUNCE_BLOCKS) {
+		return EINVAL;
+	}
+	uint8_t cmd = (nblks > 1) ? 18 : 17;
+	return sdhci_cmd(cmd, (uint32_t)lba,
+	    CMD_RESP_SHORT | CMD_FLAG_CRC | CMD_FLAG_INDEX | CMD_FLAG_DATA, (int)nblks, resp);
+}
+
 /* CMD17: read one 512-byte block at lba into the bounce buffer. */
 static int
 sdhci_read_block(uint64_t lba)
 {
-	uint32_t resp[4];
-	if (lba > UINT32_MAX) {
-		return EINVAL;
-	}
-	return sdhci_cmd(17, (uint32_t)lba,
-	    CMD_RESP_SHORT | CMD_FLAG_CRC | CMD_FLAG_INDEX | CMD_FLAG_DATA, 1, resp);
+	return sdhci_read_blocks(lba, 1);
 }
 
 /* Standard eMMC init: CMD0 -> CMD1 -> CMD2 -> CMD3 -> CMD9 -> CMD7 -> CMD16. */
@@ -544,7 +581,8 @@ sdhci_init_card(void)
 	sdhci_wr32(REG_INT_SIGNAL_EN, 0);  /* polled driver: do not raise unhandled IRQs */
 
 	/* 1-bit bus, 64-bit ADMA2 (0x18), power on 3.3V: 32-bit atomic writes! */
-	sdhci_set_host_pwr(0x18, 0x0f);
+	ss.hostctl = 0x18;
+	sdhci_set_host_pwr(ss.hostctl, 0x0f);
 	sdhci_wr32(0x3c, 0x00000000u); /* clear Auto CMD Status and HOST_CONTROL2 */
 	sdhci_wr32(REG_INT_STATUS, 0xffffffffu);
 
@@ -753,6 +791,26 @@ sdhci_init_card(void)
 			return error;
 		}
 	}
+
+	/* Try upgrading from 1-bit to 8-bit SDR bus width (8x speedup).
+	 * Verify with LBA 0 MBR signature; fall back cleanly to 1-bit on any error. */
+	if (sdhci_cmd(6, 0x03B70200u,
+	    CMD_RESP_SHORT_BUSY | CMD_FLAG_CRC | CMD_FLAG_INDEX, 0, resp) == 0) {
+		delay(2000);
+		ss.hostctl = 0x38; /* 8-bit bus + 64-bit ADMA2 */
+		sdhci_set_host_pwr(ss.hostctl, 0x0f);
+		const uint8_t *b0 = (const uint8_t *)ss.bounce;
+		if (sdhci_read_block(0) == 0 && *(const uint16_t *)&b0[510] == 0xaa55) {
+			printf("SARGO SDHCI: 8-bit bus width enabled and verified OK (CMD18 multi-block active)\n");
+		} else {
+			printf("SARGO SDHCI: 8-bit verify failed, falling back to 1-bit bus\n");
+			ss.hostctl = 0x18;
+			sdhci_set_host_pwr(ss.hostctl, 0x0f);
+			(void)sdhci_cmd(6, 0x03B70000u,
+			    CMD_RESP_SHORT_BUSY | CMD_FLAG_CRC | CMD_FLAG_INDEX, 0, resp);
+			delay(2000);
+		}
+	}
 	return 0;
 }
 
@@ -902,49 +960,23 @@ sargo_sdhci_strategy(buf_t bp)
 		uint64_t pos = off + done;
 		uint64_t lba = pos / SDHCI_BLOCK;
 		uint32_t skip = (uint32_t)(pos % SDHCI_BLOCK);
-		uint32_t want = MIN(count - done, SDHCI_BLOCK - skip);
-		error = sdhci_read_block(ss.first_block + lba);
+		uint32_t rem = count - done;
+		uint32_t nblks = (skip + rem + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
+		if (nblks > SDHCI_BOUNCE_BLOCKS) {
+			nblks = SDHCI_BOUNCE_BLOCKS;
+		}
+		if (lba + nblks > ss.nblocks) {
+			nblks = (uint32_t)(ss.nblocks - lba);
+		}
+		error = sdhci_read_blocks(ss.first_block + lba, nblks);
 		if (error) {
 			break;
 		}
+		uint32_t avail = nblks * SDHCI_BLOCK - skip;
+		uint32_t want = MIN(rem, avail);
 		memcpy(vaddr + done, (const uint8_t *)ss.bounce + skip, want);
 		done += want;
 		buf_setresid(bp, count - done);
-	}
-	if (!error) {
-		sargo_clean_dcache((vm_offset_t)vaddr, count);
-		static uint64_t sargo_total_bytes_read = 0;
-		sargo_total_bytes_read += count;
-		if ((sargo_total_bytes_read >> 20) != ((sargo_total_bytes_read - count) >> 20) &&
-		    ((sargo_total_bytes_read >> 20) % 5) == 0) {
-			printf("SARGO SDHCI: %llu MB read from eMMC\n", sargo_total_bytes_read >> 20);
-		}
-		struct vnode *vp = buf_vnode(bp);
-		const char *vname = vp ? vnode_getname(vp) : NULL;
-		daddr64_t lblk = buf_lblkno(bp);
-		boolean_t is_dsc = (vname != NULL && strnstr(vname, "dyld_shared_cache_arm64.01", strlen(vname)) != NULL);
-		boolean_t is_off58k = ((off <= 0x58000 && off + count > 0x58000) ||
-		                       (lblk == 0x58000) ||
-		                       ((uint64_t)lblk * 512 <= 0x58000 && (uint64_t)lblk * 512 + count > 0x58000) ||
-		                       ((uint64_t)lblk * 4096 <= 0x58000 && (uint64_t)lblk * 4096 + count > 0x58000) ||
-		                       ((uint64_t)lblk * 16384 <= 0x58000 && (uint64_t)lblk * 16384 + count > 0x58000));
-		boolean_t is_txt = (count >= 16 && memcmp(vaddr, "ry/TextInput/Tex", 16) == 0);
-		if (is_dsc || is_off58k || is_txt) {
-			uint64_t lba = off / SDHCI_BLOCK;
-			const uint8_t *b = (const uint8_t *)vaddr;
-			uint8_t dump[16] = {0};
-			memcpy(dump, b, count < 16 ? count : 16);
-			printf("SARGO SDHCI: read buf_blkno=%lld lba=%llu phys_lba=%llu count=%u vnode='%s' lblk=%lld bytes: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x (\"%.16s\")\n",
-			    (int64_t)buf_blkno(bp), (unsigned long long)lba,
-			    (unsigned long long)(ss.first_block + lba), count,
-			    vname ? vname : "?", (int64_t)lblk,
-			    dump[0], dump[1], dump[2], dump[3], dump[4], dump[5], dump[6], dump[7],
-			    dump[8], dump[9], dump[10], dump[11], dump[12], dump[13], dump[14], dump[15],
-			    (const char *)dump);
-		}
-		if (vname && vp) {
-			vnode_putname(vname);
-		}
 	}
 	lck_mtx_unlock(&sargo_sdhci_lock);
 	buf_unmap(bp);
@@ -1115,6 +1147,24 @@ sargo_sdhci_init(void)
 	ss.ready = true;
 	printf("SARGO SDHCI: \"%s\": first block 0x%llx, %llu MiB, read-only\n",
 	    want, ss.first_block, ss.nblocks * SDHCI_BLOCK >> 20);
+	{
+		static const uint64_t probe_lbas[] = { 0, 1, 2, 8 };
+		lck_mtx_lock(&sargo_sdhci_lock);
+		for (size_t p = 0; p < 4; p++) {
+			uint64_t rel = probe_lbas[p];
+			if (sdhci_read_block(ss.first_block + rel) == 0) {
+				const uint8_t *d = (const uint8_t *)ss.bounce;
+				printf("SARGO PROBE lba=%llu (off=0x%llx): %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x | @0x20=%02x%02x%02x%02x (\"%.4s\")\n",
+				    (unsigned long long)rel, (unsigned long long)(rel * 512),
+				    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+				    d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15],
+				    d[0x20], d[0x21], d[0x22], d[0x23], (const char *)&d[0x20]);
+			} else {
+				printf("SARGO PROBE lba=%llu read failed\n", (unsigned long long)rel);
+			}
+		}
+		lck_mtx_unlock(&sargo_sdhci_lock);
+	}
 	printf("SARGO SDHCI: sargo_clean_dcache active\n");
 	sweet_sample_start();
 	return 0;

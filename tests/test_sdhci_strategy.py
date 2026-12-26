@@ -22,6 +22,8 @@ class StrategyTests(unittest.TestCase):
 #include <string.h>
 #include <errno.h>
 #define SDHCI_BLOCK 512u
+#define SDHCI_BOUNCE_BLOCKS 128u
+#define SDHCI_BOUNCE_BYTES (SDHCI_BLOCK * SDHCI_BOUNCE_BLOCKS)
 #define B_READ 1
 #define MIN(a,b) ((a)<(b)?(a):(b))
 typedef char *caddr_t;
@@ -30,7 +32,7 @@ typedef long long daddr64_t;
 typedef int boolean_t;
 struct vnode { int x; };
 typedef struct buffer { long long block; unsigned count, flags, resid; int error; char data[1024]; } *buf_t;
-static struct { uint64_t nblocks, first_block; uint32_t secsize; uint32_t bounce[128]; } ss;
+static struct { uint64_t nblocks, first_block; uint32_t secsize; uint32_t bounce[SDHCI_BOUNCE_BYTES / 4]; } ss;
 static int sargo_sdhci_lock, reads;
 static int buf_flags(buf_t b) { return b->flags; }
 static long long buf_blkno(buf_t b) { return b->block; }
@@ -42,13 +44,15 @@ static int buf_map(buf_t b, caddr_t *p) { *p=b->data; return 0; }
 static void buf_unmap(buf_t b) { (void)b; }
 static void lck_mtx_lock(int *p) { (void)p; }
 static void lck_mtx_unlock(int *p) { (void)p; }
-static int sdhci_read_block(uint64_t lba) { reads++; memset(ss.bounce, (int)lba, 512); return 0; }
+static int sdhci_read_blocks(uint64_t lba, uint32_t nblks) { reads++; memset(ss.bounce, (int)lba, nblks * 512u); return 0; }
 static void sargo_clean_dcache(vm_offset_t p, size_t n) { (void)p; (void)n; }
 static struct vnode *buf_vnode(buf_t b) { (void)b; return NULL; }
 static const char *vnode_getname(struct vnode *v) { (void)v; return NULL; }
 static void vnode_putname(const char *p) { (void)p; }
 static daddr64_t buf_lblkno(buf_t b) { return b->block; }
+#ifndef __APPLE__
 static char *strnstr(const char *s, const char *find, size_t n) { (void)n; return strstr(s,find); }
+#endif
 '''
         main = r'''
 int main(void) {

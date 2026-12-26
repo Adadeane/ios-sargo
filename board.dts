@@ -46,10 +46,10 @@
 		name = "PM660 RTC";
 	};
 
-	// Default bring-up boot arguments (1 core first, then cpus=8 after PSCI SMP check).
+	// Verified boot arguments for iOS 26.6.2 (23G90) Home Screen on sargo (8 cores, eMMC root, no island hook).
 	boot {
 		fastboot-product = "sargo";
-		cpus = <1>;
-		bootargs = "debug=0xc", "serial=3", "cpus=1", "keepsyms=1", "-enable_kprintf_spam", "unentitled_ios_sim_launch=1", "ignition_level=1", "wdt=-1", "wdt_test=no_user_checkin", "rootrw=0", "launchd_unsecure_cache=1";
+		cpus = <8>;
+		bootargs = "debug=0xc", "serial=3", "cpus=8", "keepsyms=1", "rd=sdhciroot0", "sdhciroot=userdata", "unentitled_ios_sim_launch=1", "ignition_level=1", "wdt=-1", "wdt_test=no_user_checkin", "rootrw=0", "launchd_unsecure_cache=1", "island=0";
 	};
 };
