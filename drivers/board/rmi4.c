@@ -208,14 +208,14 @@ rmi4_ensure_clocks(vm_offset_t gcc)
 	return false;
 }
 
-static bool
+static int
 rmi4_poll_once(struct rmi4_state *st)
 {
 	/* F12 data1 holds up to 10 object records (8 bytes each). */
 	uint8_t buf[RMI4_MAX_FINGERS * RMI4_F12_OBJ_BYTES];
 	const char *err = rmi4_read_block(st, st->f12.data_base + 1u, buf, sizeof(buf));
 	if (err != NULL) {
-		return false;
+		return -1;
 	}
 
 	bool any_down = false;
@@ -246,7 +246,18 @@ rmi4_poll_once(struct rmi4_state *st)
 	/* Clear pending F01 interrupt status by reading data_base+1. */
 	uint8_t irq_sts = 0;
 	(void)rmi4_read_block(st, st->f01.data_base + 1u, &irq_sts, 1);
-	return any_down;
+	return any_down ? 1 : 0;
+}
+
+static void
+rmi4_release_all(struct rmi4_state *st)
+{
+	for (uint32_t i = 0; i < RMI4_MAX_FINGERS; i++) {
+		if (st->down[i]) {
+			st->down[i] = false;
+			hakios_touch_post(HAKIOS_TOUCH_UP, i, st->last_x[i], st->last_y[i]);
+		}
+	}
 }
 
 static void
@@ -304,14 +315,22 @@ rmi4_thread(__unused void *arg, __unused wait_result_t wr)
 
 	uint32_t fails = 0;
 	for (;;) {
-		bool active = rmi4_poll_once(st);
-		if (active) {
-			fails = 0;
-			delay(RMI4_POLL_ACTIVE_US);
+		int rc = rmi4_poll_once(st);
+		if (rc < 0) {
+			fails++;
+			if (fails == 1 || fails == 10) {
+				hakios_say("sargo-rmi4: F12 read error (%u in a row)\n", fails);
+			}
+			if (fails >= 50) {
+				hakios_say("sargo-rmi4: too many consecutive read errors (%u); releasing bus\n", fails);
+				rmi4_release_all(st);
+				hakios_geni_i2c_release(&st->i2c);
+				return;
+			}
+			delay(100000); /* 100 ms backoff on bus errors */
 		} else {
-			delay(RMI4_POLL_IDLE_US);
-			/* Simple backoff if repeated failures occur (handled inside rmi4_poll_once). */
-			(void)fails;
+			fails = 0;
+			delay(rc > 0 ? RMI4_POLL_ACTIVE_US : RMI4_POLL_IDLE_US);
 		}
 	}
 }
