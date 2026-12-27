@@ -23,13 +23,14 @@
 	};
 
 	// Samsung S6E3FA7 command-mode AMOLED panel (qcom,mdss_dsi_s6e3fa7_sdc_1080p_cmd).
+	// DCS 0x51 2-byte brightness is big-endian (MSB-first).
 	backlight {
 		type = "dcs";
 		panel-mode = "command";
 		min = <3>;
 		max = <1023>;
 		bytes = <2>;
-		byte-order = "lsb-first";
+		byte-order = "msb-first";
 	};
 
 	// Thermal frequency floors for the two CPU clusters (Silver 6x, Gold 2x).
