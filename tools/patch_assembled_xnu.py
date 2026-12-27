@@ -47,8 +47,8 @@ def main():
     print(f"[sargo-xnu] XNU tree dir: {xnu_dir}")
     print(f"[sargo-xnu] Sargo dir:    {sargo_dir}")
 
-    # 1. Copy drivers/board/sdhci.c and drivers/board/rmi4.c into bsd/dev/board/
-    for drv in ("sdhci.c", "rmi4.c"):
+    # 1. Copy drivers/board/sdhci.c, rmi4.c, adreno_a615.c into bsd/dev/board/
+    for drv in ("sdhci.c", "rmi4.c", "adreno_a615.c"):
         src_drv = os.path.join(sargo_dir, "drivers", "board", drv)
         dst_drv = os.path.join(xnu_dir, "bsd", "dev", "board", drv)
         os.makedirs(os.path.dirname(dst_drv), exist_ok=True)
@@ -59,20 +59,26 @@ def main():
     files_conf = os.path.join(xnu_dir, "bsd", "conf", "files")
     with open(files_conf, "r", encoding="utf-8", errors="ignore") as f:
         fc = f.read()
-    to_add = [f"bsd/dev/board/{d}" for d in ("sdhci.c", "rmi4.c") if f"bsd/dev/board/{d}" not in fc]
+    to_add = [f"bsd/dev/board/{d}" for d in ("sdhci.c", "rmi4.c", "adreno_a615.c") if f"bsd/dev/board/{d}" not in fc]
     if to_add:
         with open(files_conf, "a", encoding="utf-8") as f:
             for entry in to_add:
                 f.write(f"\n{entry}\t\tstandard\n")
                 print(f"[sargo-xnu] Registered {entry} in bsd/conf/files")
 
-    # 2b. Wire hakios_rmi4_init() into bsd/dev/board/drivers.c
+    # 2b. Wire hakios_rmi4_init() and hakios_adreno_a615_init() into bsd/dev/board/drivers.c
     drivers_c = os.path.join(xnu_dir, "bsd", "dev", "board", "drivers.c")
     patch_file(
         drivers_c,
         'extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */',
-        'extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */\nextern void hakios_rmi4_init(void);             /* bsd/dev/board/rmi4.c */',
+        'extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */\nextern void hakios_rmi4_init(void);             /* bsd/dev/board/rmi4.c */\nextern void hakios_adreno_a615_init(void);      /* bsd/dev/board/adreno_a615.c */',
         "declare hakios_rmi4_init",
+    )
+    patch_file(
+        drivers_c,
+        'hakios_adreno_init();  /* boot-arg adreno=N: the GPU */',
+        'hakios_adreno_init();  /* boot-arg adreno=N: the GPU */\n\t\thakios_adreno_a615_init();  /* sargo Adreno 615 probe (gpu=1) */',
+        "call hakios_adreno_a615_init",
     )
     patch_file(
         drivers_c,
