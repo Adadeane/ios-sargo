@@ -14,11 +14,14 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/board/input.h>
 #include <sys/systm.h>
 
 #include "board.h"
 #include "kernel.h"
 #include "log.h"
+#include "mmio.h"
+#include "spmi.h"
 
 #if __has_include("a630_gmu_fw.h")
 #include "a630_gmu_fw.h"
@@ -43,18 +46,46 @@
 #define GPUCC_CBCR_ENABLE           (1u << 0)
 #define GPUCC_CBCR_CLK_OFF          (1u << 31)
 
+#define SARGO_GPU_PA                0x05000000UL
+#define SARGO_GPU_SIZE              0x00040000UL
+#define RBBM_STATUS                 (0x0210u * 4u)
+#define RBBM_INT_0_STATUS           (0x0201u * 4u)
+#define CP_STAT                     (0x0828u * 4u)
+#define CP_SQE_STAT                 (0x0808u * 4u)
+
 #define SARGO_GMU_PA                0x0506a000UL
 #define SARGO_GMU_SIZE              0x00031000UL
 /* A6xx GMU word offsets (bytes = word * 4; verified against drivers/board/adreno.c) */
 #define GMU_ITCM                    (0x0c00u * 4u)
 #define GMU_DTCM                    (0x1c00u * 4u)
+#define GMU_ICACHE_CONFIG           (0x4c00u * 4u)
+#define GMU_DCACHE_CONFIG           (0x4c01u * 4u)
+#define GMU_SYS_BUS_CONFIG          (0x4c0fu * 4u)
 #define GMU_CM3_SYSRESET            (0x5000u * 4u)
 #define GMU_CM3_BOOT_CONFIG         (0x5001u * 4u)
 #define GMU_CM3_FW_INIT_RESULT      (0x501cu * 4u)
 #define GMU_CM3_CFG                 (0x502du * 4u)
+#define GMU_SPTPRAC_PWR_CLK_STATUS  (0x50d0u * 4u)
+#define GMU_RPMH_CTRL               (0x50e8u * 4u)
+#define GMU_RPMH_POWER_STATE        (0x50ecu * 4u)
+#define GMU_CX_FAL_INTF             (0x50f0u * 4u)
+#define GMU_CX_FALNEXT_INTF         (0x50f1u * 4u)
 #define GMU_HFI_CTRL_STATUS         (0x5180u * 4u)
 #define GMU_HFI_VERSION_INFO        (0x5181u * 4u)
+#define GMU_HFI_SFR_ADDR            (0x5182u * 4u)
+#define GMU_HFI_QTBL_INFO           (0x5184u * 4u)
+#define GMU_HFI_QTBL_ADDR           (0x5185u * 4u)
+#define GMU_HFI_CTRL_INIT           (0x5186u * 4u)
+#define GMU_GMU2HOST_INTR_CLR       (0x5191u * 4u)
+#define GMU_GMU2HOST_INTR_INFO      (0x5192u * 4u)
+#define GMU_HOST2GMU_INTR_SET       (0x5194u * 4u)
+#define GMU_GENERAL_7               (0x51ccu * 4u)
 #define GMU_AO_HOST_IRQ_STATUS      (0x9305u * 4u)
+#define GMU_RSCC_CONTROL_REQ        (0x9307u * 4u)
+#define GMU_RSCC_CONTROL_ACK        (0x9308u * 4u)
+#define GMU_AO_GPU_CX_BUSY_STATUS   (0x930cu * 4u)
+#define GMU_CORE_REQUEST            (1u << 30)
+#define GMU_CORE_GRANTED            (1u << 31)
 
 static bool g_a615_started;
 
@@ -134,6 +165,50 @@ a615_max_mhz_for_bin(uint32_t bin)
 		return 780u;
 	default:
 		return 0u;
+	}
+}
+
+static void
+a615_wait_power_button(void)
+{
+	struct hakios_spmi arb;
+	bool ours = false;
+
+	bzero(&arb, sizeof(arb));
+	if (!hakios_spmi_map(&arb)) {
+		printf("SARGO A615: cannot map SPMI for power wait; falling back to 20s\n");
+		a615_delay_us(20000000ULL);
+		return;
+	}
+	int ch = hakios_spmi_find(&arb, 0x0008u, &ours); /* PM660 PON (kpdpwr/resin) */
+	if (ch < 0) {
+		printf("SARGO A615: PM660 PON not found; falling back to 20s\n");
+		a615_delay_us(20000000ULL);
+		return;
+	}
+	vm_offset_t rd_ch = hakios_spmi_observer(&arb, (uint32_t)ch);
+	printf("SARGO A615: >>> PRESS POWER BUTTON TO CONTINUE <<<\n");
+
+	/* Wait for release first, then wait for press (bit 0 = KPDPWR on PM660 gen2). */
+	uint8_t sts = 0;
+	for (;;) {
+		hakios_spmi_lock();
+		const char *err = hakios_spmi_read(rd_ch, 0x10u, &sts, 1);
+		hakios_spmi_unlock();
+		if (err == NULL && (sts & 0x01u) == 0) {
+			break;
+		}
+		a615_delay_us(20000);
+	}
+	for (;;) {
+		hakios_spmi_lock();
+		const char *err = hakios_spmi_read(rd_ch, 0x10u, &sts, 1);
+		hakios_spmi_unlock();
+		if (err == NULL && (sts & 0x01u) != 0) {
+			printf("SARGO A615: Power pressed — continuing boot!\n");
+			break;
+		}
+		a615_delay_us(20000);
 	}
 }
 
@@ -236,6 +311,17 @@ hakios_adreno_a615_init(void)
 				a615_wr(gmu, GMU_CM3_FW_INIT_RESULT, 0u);
 				a615_wr(gmu, GMU_CM3_BOOT_CONFIG, 0x2u);
 				a615_wr(gmu, GMU_CM3_CFG, 0x4052u);
+				if (gpu_mode >= 6) {
+					a615_wr(gmu, GMU_CX_FALNEXT_INTF, 1u);
+					a615_wr(gmu, GMU_CX_FAL_INTF, 1u);
+					a615_wr(gmu, GMU_GENERAL_7, 1u);
+					a615_wr(gmu, GMU_HFI_SFR_ADDR, 0x06010501u);
+					a615_wr(gmu, GMU_SYS_BUS_CONFIG, 1u);
+					a615_wr(gmu, GMU_ICACHE_CONFIG, 1u);
+					a615_wr(gmu, GMU_DCACHE_CONFIG, 1u);
+					a615_wr(gmu, GMU_RPMH_CTRL, 0xf11u);
+					a615_wr(gmu, GMU_GMU2HOST_INTR_CLR, 0xffffffffu);
+				}
 				a615_wr(gmu, GMU_CM3_SYSRESET, 0u);
 
 				uint32_t init_res = 0;
@@ -253,12 +339,94 @@ hakios_adreno_a615_init(void)
 				    a615_rd(gmu, GMU_AO_HOST_IRQ_STATUS));
 			}
 #endif
+			if (gpu_mode >= 7) {
+				uint32_t ack0 = a615_rd(gmu, GMU_RSCC_CONTROL_ACK);
+				uint32_t busy0 = a615_rd(gmu, GMU_AO_GPU_CX_BUSY_STATUS);
+				a615_wr(gmu, GMU_RSCC_CONTROL_REQ, 2u);
+				uint32_t ack1 = 0;
+				for (unsigned i = 0; i < 100; i++) {
+					a615_delay_us(100);
+					ack1 = a615_rd(gmu, GMU_RSCC_CONTROL_ACK);
+					if ((ack1 & 2u) != 0) {
+						break;
+					}
+				}
+				a615_wr(gmu, GMU_RSCC_CONTROL_REQ, 0u);
+				printf("SARGO A615: RSCC ack=%#x->%#x busy=%#x\n", ack0, ack1, busy0);
+
+				a615_wr(gmu, GMU_HFI_CTRL_INIT, 1u);
+				uint32_t hfi_sts = 0;
+				for (unsigned i = 0; i < 500; i++) {
+					a615_delay_us(1000);
+					hfi_sts = a615_rd(gmu, GMU_HFI_CTRL_STATUS);
+					if ((hfi_sts & 1u) != 0) {
+						break;
+					}
+				}
+				printf("SARGO A615: HFI_INIT sts=%#x ver=%#x fw_init=%#x intr=%#x\n",
+				    hfi_sts,
+				    a615_rd(gmu, GMU_HFI_VERSION_INFO),
+				    a615_rd(gmu, GMU_CM3_FW_INIT_RESULT),
+				    a615_rd(gmu, GMU_GMU2HOST_INTR_INFO));
+			}
+			if (gpu_mode >= 6) {
+				uint32_t spt0 = a615_rd(gmu, GMU_SPTPRAC_PWR_CLK_STATUS);
+				uint32_t rpmh0 = a615_rd(gmu, GMU_RPMH_POWER_STATE);
+				uint32_t gx0 = a615_rd(gpucc, GPUCC_GX_GDSCR);
+				uint32_t info0 = a615_rd(gmu, GMU_GMU2HOST_INTR_INFO);
+				printf("SARGO A615: pre-OOB spt=%#x rpmh=%#x gx=%#x intr=%#x\n",
+				    spt0, rpmh0, gx0, info0);
+
+				a615_wr(gmu, GMU_HOST2GMU_INTR_SET, GMU_CORE_REQUEST);
+				uint32_t granted = 0;
+				for (unsigned i = 0; i < 500; i++) {
+					a615_delay_us(1000);
+					granted = a615_rd(gmu, GMU_GMU2HOST_INTR_INFO);
+					if ((granted & GMU_CORE_GRANTED) != 0) {
+						break;
+					}
+				}
+				a615_wr(gmu, GMU_GMU2HOST_INTR_CLR, GMU_CORE_GRANTED);
+				uint32_t spt1 = a615_rd(gmu, GMU_SPTPRAC_PWR_CLK_STATUS);
+				uint32_t rpmh1 = a615_rd(gmu, GMU_RPMH_POWER_STATE);
+				uint32_t gx1 = a615_rd(gpucc, GPUCC_GX_GDSCR);
+				printf("SARGO A615: post-OOB intr=%#x spt=%#x rpmh=%#x gx=%#x irq=%#x\n",
+				    granted, spt1, rpmh1, gx1, a615_rd(gmu, GMU_AO_HOST_IRQ_STATUS));
+
+				if ((gx1 & GPUCC_GDSCR_PWR_ON) != 0) {
+					vm_offset_t gpu = ml_io_map(SARGO_GPU_PA, SARGO_GPU_SIZE);
+					if (gpu != 0) {
+						printf("SARGO A615: GPU RBBM_STATUS=%#x INT0=%#x CP_STAT=%#x SQE_STAT=%#x\n",
+						    a615_rd(gpu, RBBM_STATUS),
+						    a615_rd(gpu, RBBM_INT_0_STATUS),
+						    a615_rd(gpu, CP_STAT),
+						    a615_rd(gpu, CP_SQE_STAT));
+					}
+				} else {
+					printf("SARGO A615: GX still OFF after OOB (need RSCC/PDC + HFI start)\n");
+				}
+			} else if (gpu_mode == 5) {
+				bool gx_ok = a615_enable_gdsc(gpucc, GPUCC_GX_GDSCR, "GX");
+				if (gx_ok) {
+					vm_offset_t gpu = ml_io_map(SARGO_GPU_PA, SARGO_GPU_SIZE);
+					if (gpu != 0) {
+						printf("SARGO A615: GPU RBBM_STATUS=%#x INT0=%#x CP_STAT=%#x SQE_STAT=%#x\n",
+						    a615_rd(gpu, RBBM_STATUS),
+						    a615_rd(gpu, RBBM_INT_0_STATUS),
+						    a615_rd(gpu, CP_STAT),
+						    a615_rd(gpu, CP_SQE_STAT));
+					}
+				}
+			}
 		}
 	} else {
 		printf("SARGO A615: CX/GMU domain off (safe skip; no GMU MMIO read)\n");
 	}
 
-	if (PE_parse_boot_argn("a615_pause", &pause_s, sizeof(pause_s)) && pause_s > 0) {
+	uint32_t wait_pwr = 0;
+	if (PE_parse_boot_argn("a615_wait_pwr", &wait_pwr, sizeof(wait_pwr)) && wait_pwr != 0) {
+		a615_wait_power_button();
+	} else if (PE_parse_boot_argn("a615_pause", &pause_s, sizeof(pause_s)) && pause_s > 0) {
 		if (pause_s > 30) {
 			pause_s = 30;
 		}

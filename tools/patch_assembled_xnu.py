@@ -47,8 +47,8 @@ def main():
     print(f"[sargo-xnu] XNU tree dir: {xnu_dir}")
     print(f"[sargo-xnu] Sargo dir:    {sargo_dir}")
 
-    # 1. Copy drivers/board/sdhci.c, rmi4.c, adreno_a615.c into bsd/dev/board/
-    for drv in ("sdhci.c", "rmi4.c", "adreno_a615.c"):
+    # 1. Copy board drivers into bsd/dev/board/
+    for drv in ("sdhci.c", "rmi4.c", "adreno_a615.c", "usb_log.c"):
         src_drv = os.path.join(sargo_dir, "drivers", "board", drv)
         dst_drv = os.path.join(xnu_dir, "bsd", "dev", "board", drv)
         os.makedirs(os.path.dirname(dst_drv), exist_ok=True)
@@ -59,20 +59,26 @@ def main():
     files_conf = os.path.join(xnu_dir, "bsd", "conf", "files")
     with open(files_conf, "r", encoding="utf-8", errors="ignore") as f:
         fc = f.read()
-    to_add = [f"bsd/dev/board/{d}" for d in ("sdhci.c", "rmi4.c", "adreno_a615.c") if f"bsd/dev/board/{d}" not in fc]
+    to_add = [f"bsd/dev/board/{d}" for d in ("sdhci.c", "rmi4.c", "adreno_a615.c", "usb_log.c") if f"bsd/dev/board/{d}" not in fc]
     if to_add:
         with open(files_conf, "a", encoding="utf-8") as f:
             for entry in to_add:
                 f.write(f"\n{entry}\t\tstandard\n")
                 print(f"[sargo-xnu] Registered {entry} in bsd/conf/files")
 
-    # 2b. Wire hakios_rmi4_init() and hakios_adreno_a615_init() into bsd/dev/board/drivers.c
+    # 2b. Wire hakios_rmi4_init(), hakios_adreno_a615_init(), hakios_usb_log_init() into bsd/dev/board/drivers.c
     drivers_c = os.path.join(xnu_dir, "bsd", "dev", "board", "drivers.c")
     patch_file(
         drivers_c,
         'extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */',
-        'extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */\nextern void hakios_rmi4_init(void);             /* bsd/dev/board/rmi4.c */\nextern void hakios_adreno_a615_init(void);      /* bsd/dev/board/adreno_a615.c */',
+        'extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */\nextern void hakios_rmi4_init(void);             /* bsd/dev/board/rmi4.c */\nextern void hakios_adreno_a615_init(void);      /* bsd/dev/board/adreno_a615.c */\nextern void hakios_usb_log_init(void);          /* bsd/dev/board/usb_log.c */',
         "declare hakios_rmi4_init",
+    )
+    patch_file(
+        drivers_c,
+        'hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */',
+        'hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */\n\thakios_usb_log_init();          /* boot-arg usb_log=1: live DWC3 CDC-ACM log stream (sargo) */',
+        "call hakios_usb_log_init",
     )
     patch_file(
         drivers_c,
@@ -243,6 +249,15 @@ def main():
 \t\t}
 \t}"""
     patch_file(vfs_lookup_c, vfs_target, vfs_repl, "Cryptexes/OS VFS fallback")
+
+    # 9. Hook sargo_usb_log_putc() into osfmk/arm64/loader_return.c
+    lr_c = os.path.join(xnu_dir, "osfmk", "arm64", "loader_return.c")
+    patch_file(
+        lr_c,
+        "\tloader_log_put_locked(c);\n\tif (locked) {",
+        "\tloader_log_put_locked(c);\n\t{\n\t\textern void sargo_usb_log_putc(char c);\n\t\tsargo_usb_log_putc(c);\n\t}\n\tif (locked) {",
+        "sargo_usb_log_putc hook",
+    )
 
     if failures:
         raise SystemExit("[sargo-xnu] Required patches failed: " + ", ".join(failures))
