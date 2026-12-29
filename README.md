@@ -1,46 +1,109 @@
-# Google Pixel 3a (`sargo`)
+# HakiOS on Google Pixel 3a (`sargo`)
+
+iOS 26.6.2 running on a physical Google Pixel 3a. Not an emulator, not a
+screenshot: the Darwin kernel boots on the phone's own Snapdragon 670, reaches
+the SpringBoard Home Screen, and responds to touch and buttons.
 
 | | |
 | --- | --- |
 | Device | Google Pixel 3a (`sargo`) |
-| SoC | Qualcomm Snapdragon 670 (`sdm670`); [`soc.dtsi`](soc.dtsi) |
-| State | **Boots iOS 26.6.2 (`23G90`) to SpringBoard / Home Screen** on hardware (`cpus=8`, 8-bit SDR multi-block `CMD18` eMMC root, `gpu=0` software render, `island=0`). |
+| SoC | Qualcomm Snapdragon 670 (`sdm670`) — 6× Kryo 360 Silver + 2× Kryo 360 Gold, Adreno 615 GPU |
+| System | iOS 26.6.2 (`23G90`), Darwin/XNU `12377.121.6` |
+| State | **Boots to the SpringBoard Home Screen** on hardware, all 8 cores up, software rendering (`gpu=0`), Dynamic Island off (`island=0`) |
 
-The initial bring-up runs U-Boot, the loader and kernel from RAM via `fastboot boot`. An unlocked bootloader is required. The packed image does not contain a root filesystem: supply a compatible RAM disk through the loader/bench before attempting a full boot. The default arguments let the loader select `rd=md0`.
+This repository is the `sargo` board package for the HakiOS kernel: the board
+description (`board.dts`, `soc.dtsi`), board drivers (`drivers/board/`), the
+U-Boot profile (`uefi-profiles/google/sargo/`), packing/patching tools
+(`tools/`) and bring-up notes (`notes/`). The kernel, loader and shared
+drivers live in the HakiOS kernel repository; see [`BUILDING.md`](BUILDING.md)
+for how the pieces fit together.
 
-The experimental native eMMC driver is only added by this repository's Codemagic XNU patch step, not by `tools/device.py add` or a normal kernel build. With that patched kernel, `BENCH_CMDLINE="rd=sdhciroot0 sdhciroot=userdata"` selects it explicitly. It is read-only and reports write attempts as errors; workloads requiring writable root may fail. Android's normal encrypted `userdata` is not automatically a compatible HakiOS root. Neither this driver nor the RAM-only path has been verified on the phone with this U-Boot/loader combination.
+## What works
 
-## Hardware Mapping & HakiOS Driver Compatibility
+Verified on the physical phone unless noted otherwise.
 
-Verified against the live Pixel 3a FDT (`/sys/firmware/fdt`) and mainline `sdm670-google-sargo.dts`:
+| Subsystem | Status | Notes |
+| --- | --- | --- |
+| Boot | ✅ Works | U-Boot + loader + kernel via `fastboot boot`; unlocked bootloader required |
+| Home Screen | ✅ Works | SpringBoard up on iOS 26.6.2 (`23G90`); app icons may be missing/flat under software rendering |
+| Display | ✅ Works | Samsung S6E3FA7 1080×2220 AMOLED, framebuffer scan-out (`display-scan`) |
+| Backlight | ✅ Works | MSB-first backlight control (`backlight=2`); flicker fixed |
+| Touch | ✅ Works | Synaptics S3706B RMI4 over I2C (`drivers/board/rmi4.c`, `touchscreen=1`), incl. the `ts_1p8`/PM660 GPIO12 power fix |
+| Buttons | ✅ Works | Power + volume via PM660 PON / PM660L GPIO (`buttons=1`) |
+| CPU / power | ✅ Works | 8 cores, `cpufreq` (OSM) and `ddr` (RPMh) enabled |
+| Storage | ⚠️ Experimental | Native eMMC root (`rd=sdhciroot0`) with 8-bit SDR multi-block `CMD18`; the SDHCI driver is **read-only** and only installed by the XNU patch step (`tools/patch_assembled_xnu.py`) |
+| GPU (Adreno 615) | ⚠️ In progress | GPUCC power, GMU TCM and `a630_gmu.bin` GMU firmware boot verified (`fw_init=0xbabeface`). No Metal yet — the UI is software-rendered, so expect missing/flat visuals |
+| Logging | ✅ Works | USB logging (`drivers/board/usb_log.c`, `tools/sargo-usb-log.sh`) and ramoops (`drivers/board/ramoops_log.c`) |
+| Wi-Fi / Bluetooth | ❌ Not working | `wcn3990` needs a new driver |
+| Audio / haptics | ❌ Not working | `cs35l36` amps / `drv2624` need new drivers |
+| Cellular / charging | ❔ Not tested | No driver work done yet |
 
-| Subsystem | Pixel 3a (`sargo`) Hardware | HakiOS Status | Notes |
-| --- | --- | --- | --- |
-| Boot / ABL | Google ABL (`boot.img` v2, 4K pages, `os_version=15.0.0`, `os_patch_level=2025-11`, `text_offset=0x80000`, LZ4 kernel) | Profile in [`uefi-profiles/google/sargo/`](uefi-profiles/google/sargo/) | Standard `hakios-uefi/u-boot/pack.py` emits v1 gzip; use [`tools/pack_sargo_boot.py`](tools/pack_sargo_boot.py) for Pixel 3a ABL. |
-| Memory | 2 GiB @ `0x80000000` + ~1.97 GiB @ `0x100000000` (`0x7e2c0000`) | Compatible | `PAYLOAD_BASE=0xF0000000` (64 MiB) sits in clear low RAM above `0xa1c11000`. |
-| CPU / Timer / GIC | 6x Kryo 360 Silver + 2x Kryo 360 Gold, PSCI (`smc`), GICv3 (`0x17a00000`/`0x17a60000`), 19.2 MHz, PPI 19 | Compatible | `cpufreq { block = "osm"; }` matches `qcom,clk-cpu-osm-sdm670` (`0x17d43000`, `0x17d45800`). |
-| Display / Backlight | Samsung S6E3FA7 1080×2220 command-mode AMOLED (`0x9c000000` fb), DSI0 `0xae94000`, INTF_1 `0xae6b800` | Ready (`display-scan`, `backlight`) | `dispcc-sdm845` offsets (`gdscr=0x3000`, `ahb=0x4004`, `gcc_disp_ahb=0xb00c`). |
-| Buttons / RTC | PM660 PON (`0x008`: Power + Vol-Down), PM660L GPIO7 (`0x2c6`: Vol-Up), PM660 RTC (`0x060`) | Ready (`buttons-pmic`, `rtc`) | Uses SPMI arbiter `0x0c440000`. |
-| Thermal / RPMh | TSENS v2 (`0x0c263000`, `0x0c265000`), `cmd-db` (`0x85fe0000`), APPS RSC (`0x179e0000`) | Ready (`thermal`, `ddr-rpmh`) | `thermal=1` / `ddr=1` look-only first. |
-| Storage | eMMC 5.1 (`sdhci@7c4000`, `ufshc@1d84000` disabled) | Gap (RAM-only works; native eMMC missing) | HakiOS works from RAM out of the box. The experimental native SDHCI driver is read-only and requires the XNU patch step; UEFI BlockIo support is unverified. HakiOS's native `ufshc.c` is UFS-only. |
-| Touch | Synaptics DSX/RMI4 I2C (`synaptics_dsx@20` on `i2c9@a84000`, IRQ GPIO 125, reset GPIO 99) | **Needs new driver** | HakiOS currently has `goodix`, `fts` (FT3658U SPI), `ft5x06` (I2C), and `synaptics_report.h` (TCM). Also note SDM670 TLMM uses 3 split tiles (WEST/NORTH/SOUTH) rather than a single linear base. |
-| GPU | Adreno 615 (`kgsl-3d0@5000000`, chipid `0x6010500`) | **Needs driver work** (software render works without it) | HakiOS `adreno.c` targets A660-family (`642`/`642L`/`643`); Darwin boots and draws in software (`gpu=0`). |
-| Audio / Haptics / Wi-Fi / BT | Dual Cirrus `cs35l36`, TI `drv2624`, `wcn3990` | **Needs new drivers** | HakiOS currently targets `aw88261`, `aw86927`, `wcn6750`. |
+## GPU bring-up, in order
 
-## Next Steps (on Linux or macOS)
+The Adreno 615 work (`drivers/board/adreno_a615.c`,
+[`notes/adreno-615-bringup.md`](notes/adreno-615-bringup.md)) is part-way
+through the usual sequence:
 
-1. Validate this package against `hakios-xnu-kernel`:
-   ```sh
-   tools/device.py add --from /path/to/hakios-sargo
-   tools/boards.py check
-   tools/boards.py status sargo
-   ```
-2. Build `loader.efi` (`arch/arm64/boot/build.sh`) and the kernel (`kernel/build.sh`) on Linux/macOS with the iPhoneOS SDK.
-3. Build U-Boot for `google/sargo` using [`uefi-profiles/google/sargo/`](uefi-profiles/google/sargo/) and pack with [`tools/pack_sargo_boot.py`](tools/pack_sargo_boot.py), then `fastboot boot` to verify `platform sargo` and the framebuffer console.
-4. Enable and verify `display-scan`, `buttons-pmic`, `cpufreq-epss`, `ddr-rpmh`, and `thermal` one at a time via boot-args.
-5. Implement SDM670 multi-tile TLMM support + a `touch-synaptics-rmi4` driver (I2C9 `0xa84000`, addr `0x20`) to enable touch input.
+1. ✅ Clocks/MMIO probe (read-only)
+2. ✅ GPUCC power-up and GMU TCM
+3. ✅ GMU firmware boot (`a630_gmu.bin`, `fw_init=0xbabeface`)
+4. ⏳ RSCC wake + HFI initialisation
+5. ⏳ Zap shader authentication, SQE ring test
+6. ⏳ IOSurface blit, then Metal
 
-## Reference Notes from the `sargo` Branch
+Until step 6 lands, keep `gpu=0` for a usable Home Screen.
 
-- [notes/sargo-bringup-findings.md](notes/sargo-bringup-findings.md) — Google ABL `boot.img` v2 requirements, Pixel 3a memory map / XPU carveouts, and SDCC v5 eMMC init sequence verified across 43 builds.
-- [notes/sargo_sdhci_ref.c](notes/sargo_sdhci_ref.c) — Reference SDCC v5 eMMC driver (`0x7c4000` + CQHCI `0x7c5000`, 64-bit ADMA2, ICE bypass) extracted from `sargo` patch `0082` for future native HakiOS eMMC support.
+## Building
+
+This package is consumed by a checkout of the HakiOS kernel repository:
+
+```sh
+make phone FROM=URL-OF-THIS-REPOSITORY DEVICE=sargo   # bring the package in, build kernel + loader + image
+make image DEVICE=sargo DEFCONFIG=phone_look          # rebuild the image for another kind of run
+tools/boards.py check                                 # validate this package
+tools/boards.py status sargo                          # what the phone can turn on next
+```
+
+`FROM=` also accepts a local directory checkout. Full details, including what
+is deliberately never in this repository, are in
+[`BUILDING.md`](BUILDING.md). Pixel 3a boot images need
+[`tools/pack_sargo_boot.py`](tools/pack_sargo_boot.py) (Google ABL wants
+`boot.img` v2; the stock packer emits v1).
+
+## Before you boot anything
+
+Read this part. It is a research port, not a daily-driver ROM.
+
+- **Nothing Apple or Qualcomm is in this repo.** No IPSW, no system image, no
+  firmware blobs, no keys. The packed image contains no root filesystem: you
+  supply your own compatible system image/RAM disk (`rd=md0` by default), and
+  GPU firmware files are yours to provide from your own device. Do not commit
+  any of them.
+- **Unlocked bootloader required**, and the normal path is `fastboot boot`
+  (runs from RAM, writes nothing). Flashing partitions is not the supported
+  route; if you experiment anyway, back up first and know how to restore
+  stock.
+- **The eMMC root path is experimental and read-only**
+  (`rd=sdhciroot0 sdhciroot=userdata`). Android's encrypted `userdata` is not
+  automatically a compatible root, write attempts error out, and workloads
+  needing a writable root may fail. Treat any partition you point it at as
+  disposable.
+- **Expect rough edges:** software rendering, missing app icons, no
+  Wi-Fi/Bluetooth/audio, and boot arguments that matter
+  (`cpus=8 island=0 buttons=1 backlight=2 touchscreen=1 gpu=0` — see
+  `board.dts`). Change one thing at a time and keep the USB log attached.
+- Keep the battery charged and a stock restore path handy. If it wedges,
+  force-reboot with Power + Volume Down; the RAM-boot path leaves Android
+  untouched.
+
+## Notes and references
+
+- [`notes/sargo-bringup-findings.md`](notes/sargo-bringup-findings.md) — ABL
+  `boot.img` v2 requirements, memory map/XPU carveouts, SDCC v5 eMMC init.
+- [`notes/adreno-615-bringup.md`](notes/adreno-615-bringup.md) — Adreno 615
+  hardware map, quirks, power levels, and the delta from the A660 driver.
+- [`notes/boot-audit.md`](notes/boot-audit.md),
+  [`notes/qemu-boot-test.md`](notes/qemu-boot-test.md) — boot audits and the
+  QEMU test path.
+- Hardware mapping was verified against the live Pixel 3a FDT and mainline
+  `sdm670-google-sargo.dts`.
